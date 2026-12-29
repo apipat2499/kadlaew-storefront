@@ -1,6 +1,8 @@
 (() => {
   const DEFAULT_ACCENT = '#C84324';
   const DEFAULT_TITLE = 'คัดแล้วว่าคุ้ม · รวมพิกัดของดี Shopee แยกตามหมวดเพจ';
+  const DEFAULT_DESCRIPTION =
+    'รวมพิกัดของดีขายดีเรตติ้งสูงจาก 16 เพจในเครือ มีรูปและราคาจริง กดเทียบแล้วไปซื้อบน Shopee ได้ทันที';
 
   const state = {
     catalog: null,
@@ -55,6 +57,7 @@
     btnResetFilters: document.getElementById('btn-reset-filters'),
     gridProducts: document.getElementById('grid-products'),
     footerStats: document.getElementById('footer-stats'),
+    footerSeoLinks: document.getElementById('footer-seo-links'),
     qlBackdrop: document.getElementById('ql-backdrop'),
     qlDrawer: document.getElementById('ql-drawer'),
     qlCatDot: document.getElementById('ql-cat-dot'),
@@ -163,17 +166,42 @@
 
   function readPageFromUrl() {
     const params = new URLSearchParams(window.location.search);
-    return (params.get('page') || '').trim();
+    const queryPage = (params.get('page') || '').trim();
+    if (queryPage) return queryPage;
+    if (typeof window.__INITIAL_PAGE_SLUG__ === 'string' && window.__INITIAL_PAGE_SLUG__.trim()) {
+      return window.__INITIAL_PAGE_SLUG__.trim();
+    }
+    return '';
   }
 
   function syncUrlPage(pageKey) {
     const url = new URL(window.location.href);
+    const isStaticCategoryPage =
+      /\/[^/]+\.html$/i.test(url.pathname) && !/\/index\.html$/i.test(url.pathname);
+    if (isStaticCategoryPage) {
+      url.pathname = url.pathname.replace(/[^/]+\.html$/i, '');
+    }
     if (pageKey) {
       url.searchParams.set('page', pageKey);
     } else {
       url.searchParams.delete('page');
     }
     window.history.replaceState({}, '', url.toString());
+  }
+
+  function updateMetaDescription(text) {
+    const metaDesc = document.querySelector('meta[name="description"]');
+    if (metaDesc) {
+      metaDesc.setAttribute('content', text);
+    }
+  }
+
+  function clearSeoPrerender() {
+    const prerenderEl = document.getElementById('seo-prerender');
+    if (prerenderEl) {
+      prerenderEl.hidden = true;
+      prerenderEl.innerHTML = '';
+    }
   }
 
   function getActivePageMeta() {
@@ -239,11 +267,17 @@
 
     if (meta) {
       document.title = `${meta.name} · คัดแล้วว่าคุ้ม`;
+      updateMetaDescription(
+        meta.tagline
+          ? `${meta.name} — ${meta.tagline} (${meta.product_count} ชิ้นคัดแล้ว ราคาจริงหน่วยบาท)`
+          : DEFAULT_DESCRIPTION,
+      );
       els.brandMark.hidden = true;
       els.btnAllPages.hidden = false;
       els.heroSection.classList.add('is-branded');
     } else {
       document.title = DEFAULT_TITLE;
+      updateMetaDescription(DEFAULT_DESCRIPTION);
       els.brandMark.hidden = false;
       els.btnAllPages.hidden = true;
       els.heroSection.classList.remove('is-branded');
@@ -712,6 +746,16 @@
     if (!state.catalog) return;
     const dateStr = (state.catalog.generated_at || state.catalog.source_updated_at || '').slice(0, 10);
     els.footerStats.textContent = `สินค้าคัดแล้ว ${state.catalog.total_unique_products.toLocaleString('th-TH')} ชิ้น · ${state.catalog.total_categories} หมวดเพจ · อัปเดตล่าสุด ${dateStr || '-'}`;
+
+    if (els.footerSeoLinks) {
+      const links = (state.catalog.pages || [])
+        .filter((p) => p.product_count > 0)
+        .map(
+          (p) =>
+            `<a class="footer-seo-link" href="./${encodeURIComponent(p.page_key)}.html">${escapeHtml(p.short || p.name)}</a>`,
+        );
+      els.footerSeoLinks.innerHTML = links.join('');
+    }
   }
 
   /* =========================================================
@@ -872,6 +916,7 @@
       renderCollections();
       renderCatalog();
       renderFooter();
+      clearSeoPrerender();
     } catch (err) {
       els.heroSkeleton.hidden = true;
       els.stateLoading.hidden = true;

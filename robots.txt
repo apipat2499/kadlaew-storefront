@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://apipat2499.github.io/kadlaew-storefront/sitemap.xml
