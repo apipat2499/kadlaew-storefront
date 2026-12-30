@@ -3,18 +3,29 @@
   const DEFAULT_TITLE = 'คัดแล้วว่าคุ้ม · รวมพิกัดของดี Shopee แยกตามหมวดเพจ';
   const DEFAULT_DESCRIPTION =
     'รวมพิกัดของดีขายดีเรตติ้งสูงจาก 16 เพจในเครือ มีรูปและราคาจริง กดเทียบแล้วไปซื้อบน Shopee ได้ทันที';
+  const CATALOG_PAGE_SIZE = 24;
+  const SEARCH_DEBOUNCE_MS = 150;
+  const MAX_VISIBLE_AVATAR_STORES = 10;
+  const MAX_VISIBLE_EXTRA_CATS = 12;
 
   const state = {
     catalog: null,
     productMap: new Map(),
     pageMap: new Map(),
+    scopedProducts: [],
+    filteredProducts: [],
     pageKey: '',
     budget: 'all',
+    subcategory: 'all',
     sort: 'sold',
     query: '',
+    visibleCount: CATALOG_PAGE_SIZE,
     heroAnimatedOnce: false,
     collectionsExpandedInBranded: false,
+    allCategoriesExpanded: false,
     activeQuickLookId: null,
+    qlImages: [],
+    qlIndex: 0,
     lastFocusedEl: null,
   };
 
@@ -49,6 +60,7 @@
     sectionCatalog: document.getElementById('section-catalog'),
     catalogHeading: document.getElementById('catalog-heading'),
     catalogCount: document.getElementById('catalog-count'),
+    filterBar: document.getElementById('filter-bar'),
     searchInput: document.getElementById('search-input'),
     searchClear: document.getElementById('search-clear'),
     budgetChips: document.getElementById('budget-chips'),
@@ -66,10 +78,84 @@
     qlBody: document.getElementById('ql-body'),
     qlFooter: document.getElementById('ql-footer'),
     toast: document.getElementById('toast'),
+    // Dynamically injected scalable UI controls
+    btnExpandCategories: null,
+    subcatBar: null,
+    subcatChips: null,
+    catalogPagination: null,
+    paginationStatus: null,
+    btnLoadMore: null,
+    btnBackToTop: null,
   };
 
   let toastTimer = null;
   let closeDrawerTimer = null;
+  let searchDebounceTimer = null;
+  let scrollRafId = null;
+
+  function initDynamicUi() {
+    // 1. Add "ใหม่ล่าสุด" option to sortSelect if not already present
+    if (els.sortSelect && !els.sortSelect.querySelector('option[value="newest"]')) {
+      const opt = document.createElement('option');
+      opt.value = 'newest';
+      opt.textContent = 'เรียง: ใหม่ล่าสุด';
+      els.sortSelect.appendChild(opt);
+    }
+
+    // 2. Collapsible categories toggle button inside collectionsBody
+    if (els.collectionsBody && !document.getElementById('btn-expand-categories')) {
+      const wrap = document.createElement('div');
+      wrap.className = 'collections-expand-row';
+      wrap.id = 'collections-expand-row';
+      wrap.hidden = true;
+      wrap.innerHTML =
+        '<button type="button" class="btn-subtle btn-expand-categories" id="btn-expand-categories" aria-expanded="false"></button>';
+      els.collectionsBody.appendChild(wrap);
+      els.btnExpandCategories = wrap.querySelector('#btn-expand-categories');
+    }
+
+    // 3. Subcategory horizontal chips bar above catalog grid
+    if (els.filterBar && !document.getElementById('subcat-bar')) {
+      const bar = document.createElement('div');
+      bar.id = 'subcat-bar';
+      bar.className = 'subcat-bar';
+      bar.hidden = true;
+      bar.setAttribute('aria-label', 'กรองตามหมวดย่อย');
+      bar.innerHTML =
+        '<span class="subcat-bar-label">หมวดย่อย</span><div class="subcat-chips" id="subcat-chips" role="group" aria-label="ตัวกรองหมวดย่อย"></div>';
+      els.filterBar.insertAdjacentElement('afterend', bar);
+      els.subcatBar = bar;
+      els.subcatChips = bar.querySelector('#subcat-chips');
+    }
+
+    // 4. Progressive rendering / Load More footer below product grid
+    if (els.gridProducts && !document.getElementById('catalog-pagination')) {
+      const pag = document.createElement('div');
+      pag.id = 'catalog-pagination';
+      pag.className = 'catalog-pagination';
+      pag.hidden = true;
+      pag.innerHTML = `
+        <p class="pagination-status mono" id="pagination-status"></p>
+        <button type="button" class="btn-nav-secondary btn-load-more" id="btn-load-more"></button>
+      `;
+      els.gridProducts.insertAdjacentElement('afterend', pag);
+      els.catalogPagination = pag;
+      els.paginationStatus = pag.querySelector('#pagination-status');
+      els.btnLoadMore = pag.querySelector('#btn-load-more');
+    }
+
+    // 5. Floating Back-to-Top button
+    if (!document.getElementById('btn-back-to-top')) {
+      const btt = document.createElement('button');
+      btt.type = 'button';
+      btt.id = 'btn-back-to-top';
+      btt.className = 'btn-back-to-top';
+      btt.setAttribute('aria-label', 'กลับขึ้นด้านบน');
+      btt.textContent = '↑ ขึ้นด้านบน';
+      document.body.appendChild(btt);
+      els.btnBackToTop = btt;
+    }
+  }
 
   function showToast(msg) {
     if (!els.toast) return;
@@ -133,6 +219,33 @@
     return item.short_url || item.short_link || '#';
   }
 
+  function getProductImages(item) {
+    if (!item || typeof item !== 'object') return [];
+    const seen = new Set();
+    const out = [];
+    const addUrl = (raw) => {
+      if (typeof raw !== 'string') return;
+      const trimmed = raw.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      out.push(trimmed);
+    };
+    if (Array.isArray(item.images) && item.images.length > 0) {
+      for (const u of item.images) {
+        addUrl(u);
+        if (out.length >= 5) break;
+      }
+    }
+    const primary = typeof item.image_url === 'string' ? item.image_url.trim() : '';
+    if (out.length === 0 && primary) {
+      addUrl(primary);
+    } else if (primary && !seen.has(primary)) {
+      out.unshift(primary);
+      if (out.length > 5) out.length = 5;
+    }
+    return out;
+  }
+
   function getSafeHttpsUrl(raw) {
     if (typeof raw !== 'string') return '';
     const trimmed = raw.trim();
@@ -164,21 +277,27 @@
     }
   }
 
+  function isStaticCategoryPathname(pathname) {
+    return /\/[^/]+\.html$/i.test(pathname) && !/\/index\.html$/i.test(pathname);
+  }
+
   function readPageFromUrl() {
     const params = new URLSearchParams(window.location.search);
     const queryPage = (params.get('page') || '').trim();
     if (queryPage) return queryPage;
-    if (typeof window.__INITIAL_PAGE_SLUG__ === 'string' && window.__INITIAL_PAGE_SLUG__.trim()) {
+    if (
+      isStaticCategoryPathname(window.location.pathname) &&
+      typeof window.__INITIAL_PAGE_SLUG__ === 'string' &&
+      window.__INITIAL_PAGE_SLUG__.trim()
+    ) {
       return window.__INITIAL_PAGE_SLUG__.trim();
     }
     return '';
   }
 
-  function syncUrlPage(pageKey) {
+  function syncUrlPage(pageKey, { replace = false } = {}) {
     const url = new URL(window.location.href);
-    const isStaticCategoryPage =
-      /\/[^/]+\.html$/i.test(url.pathname) && !/\/index\.html$/i.test(url.pathname);
-    if (isStaticCategoryPage) {
+    if (isStaticCategoryPathname(url.pathname)) {
       url.pathname = url.pathname.replace(/[^/]+\.html$/i, '');
     }
     if (pageKey) {
@@ -186,7 +305,12 @@
     } else {
       url.searchParams.delete('page');
     }
-    window.history.replaceState({}, '', url.toString());
+    const nextUrl = url.toString();
+    if (replace) {
+      window.history.replaceState({ pageKey }, '', nextUrl);
+    } else if (nextUrl !== window.location.href) {
+      window.history.pushState({ pageKey }, '', nextUrl);
+    }
   }
 
   function updateMetaDescription(text) {
@@ -209,23 +333,54 @@
     return state.pageMap.get(state.pageKey) || null;
   }
 
-  function getScopedProducts() {
-    if (!state.catalog) return [];
+  function parseAddedTimestamp(item) {
+    const raw = item.added_at || item.updated_at || item.created_at || '';
+    if (!raw) return 0;
+    const ts = Date.parse(String(raw));
+    return Number.isFinite(ts) ? ts : 0;
+  }
+
+  function preIndexProduct(item, idx) {
+    if (!item || typeof item !== 'object') return;
+    const pageMeta = state.pageMap.get(item.page_key);
+    item._origIndex = idx;
+    item._addedTs = parseAddedTimestamp(item);
+    item._searchText = [
+      item.name || '',
+      item.category_name || '',
+      item.subcategory || '',
+      pageMeta?.name || '',
+      pageMeta?.short || '',
+    ]
+      .join(' ')
+      .toLowerCase();
+  }
+
+  function computeScopedProducts() {
+    if (!state.catalog) {
+      state.scopedProducts = [];
+      return state.scopedProducts;
+    }
     const base =
-      state.pageKey && state.catalog.products_by_page[state.pageKey]
+      state.pageKey && state.catalog.products_by_page && state.catalog.products_by_page[state.pageKey]
         ? [...state.catalog.products_by_page[state.pageKey]]
-        : [...state.catalog.products];
+        : [...(state.catalog.products || [])];
 
     base.sort((a, b) => {
       const sd = (Number(b.monthly_sold_count) || 0) - (Number(a.monthly_sold_count) || 0);
       if (sd !== 0) return sd;
       return (Number(b.rating_star) || 0) - (Number(a.rating_star) || 0);
     });
+    state.scopedProducts = base;
     return base;
   }
 
+  function getScopedProducts() {
+    return state.scopedProducts;
+  }
+
   function getFilteredProducts() {
-    const base = getScopedProducts();
+    const base = state.scopedProducts;
     const q = state.query.trim().toLowerCase();
 
     const filtered = base.filter((item) => {
@@ -234,28 +389,40 @@
       if (state.budget === '200to499' && (price < 200 || price > 499)) return false;
       if (state.budget === '500plus' && price < 500) return false;
 
+      if (state.subcategory !== 'all') {
+        const sub = (item.subcategory || '').trim();
+        if (sub !== state.subcategory) return false;
+      }
+
       if (q) {
-        const hay = `${item.name} ${item.category_name || ''} ${item.subcategory || ''}`.toLowerCase();
+        const hay =
+          item._searchText ||
+          `${item.name || ''} ${item.category_name || ''} ${item.subcategory || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
 
-    filtered.sort((a, b) => {
-      if (state.sort === 'rating') {
+    if (state.sort === 'rating') {
+      filtered.sort((a, b) => {
         const rd = (Number(b.rating_star) || 0) - (Number(a.rating_star) || 0);
         if (rd !== 0) return rd;
         return (Number(b.monthly_sold_count) || 0) - (Number(a.monthly_sold_count) || 0);
-      }
-      if (state.sort === 'price_asc') {
+      });
+    } else if (state.sort === 'price_asc') {
+      filtered.sort((a, b) => {
         const pd = (Number(a.unit_price) || 0) - (Number(b.unit_price) || 0);
         if (pd !== 0) return pd;
         return (Number(b.monthly_sold_count) || 0) - (Number(a.monthly_sold_count) || 0);
-      }
-      const sd = (Number(b.monthly_sold_count) || 0) - (Number(a.monthly_sold_count) || 0);
-      if (sd !== 0) return sd;
-      return (Number(b.rating_star) || 0) - (Number(a.rating_star) || 0);
-    });
+      });
+    } else if (state.sort === 'newest') {
+      filtered.sort((a, b) => {
+        const td = (b._addedTs || 0) - (a._addedTs || 0);
+        if (td !== 0) return td;
+        return (b._origIndex ?? 0) - (a._origIndex ?? 0);
+      });
+    }
+    // Note: default 'sold' order is already preserved from state.scopedProducts
 
     return filtered;
   }
@@ -433,10 +600,22 @@
     els.collectionAllCount.textContent = total.toLocaleString('th-TH');
     els.btnCollectionAll.classList.toggle('active', state.pageKey === '');
 
-    const withAvatar = state.catalog.pages.filter((p) => p.product_count > 0 && p.avatar_file);
-    const withoutAvatar = state.catalog.pages.filter((p) => p.product_count > 0 && !p.avatar_file);
+    const activePages = state.catalog.pages.filter((p) => p.product_count > 0);
+    const withAvatar = activePages.filter((p) => p.avatar_file);
+    const withoutAvatar = activePages.filter((p) => !p.avatar_file);
 
-    els.storeGrid.innerHTML = withAvatar
+    const hiddenAvatarCount = Math.max(0, withAvatar.length - MAX_VISIBLE_AVATAR_STORES);
+    const hiddenExtraCount = Math.max(0, withoutAvatar.length - MAX_VISIBLE_EXTRA_CATS);
+    const totalHiddenCats = hiddenAvatarCount + hiddenExtraCount;
+
+    const visibleWithAvatar = state.allCategoriesExpanded
+      ? withAvatar
+      : withAvatar.slice(0, MAX_VISIBLE_AVATAR_STORES);
+    const visibleWithoutAvatar = state.allCategoriesExpanded
+      ? withoutAvatar
+      : withoutAvatar.slice(0, MAX_VISIBLE_EXTRA_CATS);
+
+    els.storeGrid.innerHTML = visibleWithAvatar
       .map((p) => {
         const isActive = state.pageKey === p.page_key;
         const accent = p.accent_color || DEFAULT_ACCENT;
@@ -461,9 +640,9 @@
       })
       .join('');
 
-    if (withoutAvatar.length > 0) {
+    if (visibleWithoutAvatar.length > 0) {
       els.extraCatsRow.hidden = false;
-      els.extraCatsChips.innerHTML = withoutAvatar
+      els.extraCatsChips.innerHTML = visibleWithoutAvatar
         .map((p) => {
           const isActive = state.pageKey === p.page_key;
           const accent = p.accent_color || DEFAULT_ACCENT;
@@ -488,6 +667,24 @@
       els.extraCatsChips.innerHTML = '';
     }
 
+    const expandRow = document.getElementById('collections-expand-row');
+    if (expandRow && els.btnExpandCategories) {
+      if (totalHiddenCats > 0) {
+        expandRow.hidden = false;
+        els.btnExpandCategories.setAttribute(
+          'aria-expanded',
+          state.allCategoriesExpanded ? 'true' : 'false',
+        );
+        els.btnExpandCategories.textContent = state.allCategoriesExpanded
+          ? 'ย่อหมวด'
+          : `ดูหมวดทั้งหมด (+${totalHiddenCats.toLocaleString('th-TH')} หมวด)`;
+      } else {
+        expandRow.hidden = true;
+      }
+    }
+
+    els.btnToggleCollections.textContent = `เปลี่ยนร้าน / ดูหมวดอื่น (${activePages.length.toLocaleString('th-TH')})`;
+
     if (state.pageKey) {
       els.collectionsHeading.textContent = 'เปลี่ยนร้านหรือดูหมวดอื่น';
       els.btnToggleCollections.hidden = false;
@@ -504,24 +701,27 @@
 
   function pickBentoItems(scoped) {
     if (scoped.length < 4) return [];
-    const heroId = scoped[0]?.product_id;
+    const heroTopIds = new Set(scoped.slice(0, 3).map((x) => x.product_id));
 
     if (state.pageKey) {
-      return scoped.slice(1, 4);
+      if (scoped.length >= 6) {
+        return scoped.slice(3, 6);
+      }
+      return scoped.filter((item) => !heroTopIds.has(item.product_id)).slice(0, 3);
     }
 
-    // Home mode: 3 diverse-category top sellers excluding Hero #1
+    // Home mode: 3 diverse-category top sellers excluding Hero top 3
     const picked = [];
     const usedPages = new Set([scoped[0]?.page_key]);
     for (const item of scoped) {
-      if (item.product_id === heroId) continue;
+      if (heroTopIds.has(item.product_id)) continue;
       if (usedPages.has(item.page_key)) continue;
       picked.push(item);
       usedPages.add(item.page_key);
       if (picked.length === 3) break;
     }
     if (picked.length < 3) {
-      const pickedIds = new Set([heroId, ...picked.map((x) => x.product_id)]);
+      const pickedIds = new Set([...heroTopIds, ...picked.map((x) => x.product_id)]);
       for (const item of scoped) {
         if (pickedIds.has(item.product_id)) continue;
         picked.push(item);
@@ -533,13 +733,7 @@
   }
 
   function renderBento(scoped) {
-    const shouldShow =
-      !state.query.trim() &&
-      state.budget === 'all' &&
-      state.sort === 'sold' &&
-      scoped.length >= 4;
-
-    if (!shouldShow) {
+    if (scoped.length < 4) {
       els.sectionBento.hidden = true;
       els.bentoGrid.innerHTML = '';
       return;
@@ -621,20 +815,15 @@
         </div>
       </article>
       <div class="bento-stack">
-        ${renderSideCard(side1, state.pageKey ? 'ขายดี #3' : 'ยอดนิยม')}
-        ${renderSideCard(side2, state.pageKey ? 'ขายดี #4' : 'ยอดนิยม')}
+        ${renderSideCard(side1, state.pageKey ? 'ขายดี #5' : 'ยอดนิยม')}
+        ${renderSideCard(side2, state.pageKey ? 'ขายดี #6' : 'ยอดนิยม')}
       </div>
     `;
   }
 
   function renderBudgetBand(scoped) {
     const under199 = scoped.filter((p) => (Number(p.unit_price) || 0) <= 199);
-    const shouldShow =
-      !state.query.trim() &&
-      state.budget === 'all' &&
-      under199.length >= 2;
-
-    if (!shouldShow) {
+    if (under199.length < 2) {
       els.sectionBudgetBand.hidden = true;
       els.obsidianGrid.innerHTML = '';
       return;
@@ -677,6 +866,9 @@
     const buyUrl = getBuyUrl(item);
     const subcat = item.subcategory || item.category_name || 'สินค้าคัดแล้ว';
     const price = Number(item.unit_price) || 0;
+    const images = getProductImages(item);
+    const primaryImg = images[0] || item.image_url || '';
+    const hoverImg = images.length >= 2 ? images[1] : '';
 
     let tagHtml = '';
     if (rankNum && rankNum <= 3) {
@@ -686,11 +878,16 @@
     }
 
     const proofHtml = formatProofHtml(item);
+    const photoCountHtml =
+      images.length >= 2
+        ? `<span class="card-photo-count mono" aria-hidden="true">${images.length} รูป</span>`
+        : '';
 
     return `
       <article class="product-card">
-        <div class="card-media" data-quick-look="${escapeHtml(item.product_id)}" role="button" tabindex="0" aria-label="ดูรายละเอียด ${escapeHtml(item.name)}">
-          <img src="${escapeHtml(item.image_url)}" alt="${escapeHtml(item.name)}" loading="lazy" decoding="async" />
+        <div class="card-media${hoverImg ? ' has-hover-swap' : ''}" data-quick-look="${escapeHtml(item.product_id)}"${hoverImg ? ` data-hover-img="${escapeHtml(hoverImg)}"` : ''} role="button" tabindex="0" aria-label="ดูรายละเอียด ${escapeHtml(item.name)}">
+          <img class="card-img-primary" src="${escapeHtml(primaryImg)}" alt="${escapeHtml(item.name)}" loading="lazy" decoding="async" />
+          ${photoCountHtml}
         </div>
         <div class="product-body">
           <div class="product-meta-row">
@@ -712,16 +909,79 @@
     `;
   }
 
-  function renderCatalog() {
+  function renderPageHighlights() {
+    if (!state.catalog) return;
+    const scoped = state.scopedProducts;
+    renderBento(scoped);
+    renderBudgetBand(scoped);
+  }
+
+  function renderSubcategoryChips() {
+    if (!els.subcatBar || !els.subcatChips) return;
+    const scoped = state.scopedProducts;
+    const counts = new Map();
+    for (const item of scoped) {
+      const sub = (item.subcategory || '').trim();
+      if (!sub) continue;
+      counts.set(sub, (counts.get(sub) || 0) + 1);
+    }
+
+    if (counts.size < 2) {
+      els.subcatBar.hidden = true;
+      els.subcatChips.innerHTML = '';
+      if (state.subcategory !== 'all') state.subcategory = 'all';
+      return;
+    }
+
+    const sortedSubs = [...counts.entries()].sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      return a[0].localeCompare(b[0], 'th');
+    });
+
+    if (state.subcategory !== 'all' && !counts.has(state.subcategory)) {
+      state.subcategory = 'all';
+    }
+
+    els.subcatBar.hidden = false;
+    els.subcatChips.innerHTML = [
+      `<button type="button" class="chip subcat-chip ${state.subcategory === 'all' ? 'active' : ''}" data-subcat="all">ทั้งหมด <span class="subcat-count mono">${scoped.length.toLocaleString('th-TH')}</span></button>`,
+      ...sortedSubs.map(([sub, cnt]) => {
+        const isActive = state.subcategory === sub;
+        return `<button type="button" class="chip subcat-chip ${isActive ? 'active' : ''}" data-subcat="${escapeHtml(sub)}">${escapeHtml(sub)} <span class="subcat-count mono">${cnt.toLocaleString('th-TH')}</span></button>`;
+      }),
+    ].join('');
+  }
+
+  function updatePaginationUi(shown, total) {
+    if (!els.catalogPagination || !els.paginationStatus || !els.btnLoadMore) return;
+    if (total === 0) {
+      els.catalogPagination.hidden = true;
+      return;
+    }
+
+    els.catalogPagination.hidden = false;
+    els.paginationStatus.textContent = `แสดงแล้ว ${shown.toLocaleString('th-TH')} จาก ${total.toLocaleString('th-TH')} รายการ`;
+
+    const remaining = total - shown;
+    if (remaining > 0) {
+      const nextBatch = Math.min(CATALOG_PAGE_SIZE, remaining);
+      els.btnLoadMore.hidden = false;
+      els.btnLoadMore.textContent = `ดูสินค้าเพิ่มอีก ${nextBatch.toLocaleString('th-TH')} รายการ`;
+    } else {
+      els.btnLoadMore.hidden = true;
+    }
+  }
+
+  function renderCatalog({ append = false, startFrom = 0 } = {}) {
     if (!state.catalog) return;
     els.stateLoading.hidden = true;
     els.stateError.hidden = true;
 
-    const scoped = getScopedProducts();
-    renderBento(scoped);
-    renderBudgetBand(scoped);
+    if (!append) {
+      state.filteredProducts = getFilteredProducts();
+    }
 
-    const list = getFilteredProducts();
+    const list = state.filteredProducts;
     const meta = getActivePageMeta();
 
     els.sectionCatalog.hidden = false;
@@ -733,13 +993,31 @@
     if (list.length === 0) {
       els.stateEmpty.hidden = false;
       els.gridProducts.innerHTML = '';
+      updatePaginationUi(0, 0);
       return;
     }
 
     els.stateEmpty.hidden = true;
-    els.gridProducts.innerHTML = list
-      .map((item, idx) => renderCardHtml(item, state.sort === 'sold' && idx < 3 ? idx + 1 : null))
-      .join('');
+    const endIdx = Math.min(state.visibleCount, list.length);
+
+    if (append) {
+      const startIdx = Math.max(0, startFrom);
+      const chunkHtml = list
+        .slice(startIdx, endIdx)
+        .map((item, offset) => {
+          const idx = startIdx + offset;
+          return renderCardHtml(item, state.sort === 'sold' && idx < 3 ? idx + 1 : null);
+        })
+        .join('');
+      els.gridProducts.insertAdjacentHTML('beforeend', chunkHtml);
+    } else {
+      els.gridProducts.innerHTML = list
+        .slice(0, endIdx)
+        .map((item, idx) => renderCardHtml(item, state.sort === 'sold' && idx < 3 ? idx + 1 : null))
+        .join('');
+    }
+
+    updatePaginationUi(endIdx, list.length);
   }
 
   function renderFooter() {
@@ -759,8 +1037,84 @@
   }
 
   /* =========================================================
-     QUICK-LOOK DRAWER
+     QUICK-LOOK DRAWER (MULTI-PHOTO GALLERY)
      ========================================================= */
+  function syncQuickLookGalleryControls() {
+    const len = state.qlImages.length;
+    const prevBtn = els.qlBody.querySelector('#ql-nav-prev');
+    const nextBtn = els.qlBody.querySelector('#ql-nav-next');
+    const counterEl = els.qlBody.querySelector('#ql-counter');
+    const thumbsWrap = els.qlBody.querySelector('#ql-thumbs');
+
+    if (len <= 1) {
+      if (prevBtn) prevBtn.hidden = true;
+      if (nextBtn) nextBtn.hidden = true;
+      if (counterEl) counterEl.hidden = true;
+      if (thumbsWrap) thumbsWrap.hidden = true;
+      return;
+    }
+
+    if (prevBtn) prevBtn.hidden = false;
+    if (nextBtn) nextBtn.hidden = false;
+    if (counterEl) {
+      counterEl.hidden = false;
+      counterEl.textContent = `${state.qlIndex + 1} / ${len}`;
+    }
+    if (thumbsWrap) {
+      thumbsWrap.hidden = false;
+      const thumbBtns = thumbsWrap.querySelectorAll('button[data-ql-thumb]');
+      thumbBtns.forEach((btn, i) => {
+        btn.setAttribute('data-ql-thumb', String(i));
+        btn.setAttribute('aria-label', `ดูรูปที่ ${i + 1}`);
+        const isActive = i === state.qlIndex;
+        btn.classList.toggle('is-active', isActive);
+        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      });
+    }
+  }
+
+  function setQuickLookImage(nextIdx) {
+    const len = state.qlImages.length;
+    if (len === 0) return;
+    const normalized = ((nextIdx % len) + len) % len;
+    state.qlIndex = normalized;
+
+    const mainImg = els.qlBody.querySelector('#ql-img');
+    if (mainImg) {
+      const nextUrl = state.qlImages[normalized];
+      if (mainImg.getAttribute('src') !== nextUrl) {
+        mainImg.src = nextUrl;
+      }
+    }
+
+    syncQuickLookGalleryControls();
+
+    const activeThumb = els.qlBody.querySelector(`.ql-thumb[data-ql-thumb="${normalized}"]`);
+    if (activeThumb && typeof activeThumb.scrollIntoView === 'function') {
+      activeThumb.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+    }
+  }
+
+  function removeBrokenQuickLookImage(brokenUrl) {
+    const idx = state.qlImages.indexOf(brokenUrl);
+    if (idx === -1 || state.qlImages.length <= 1) return;
+
+    state.qlImages.splice(idx, 1);
+    const thumbsWrap = els.qlBody.querySelector('#ql-thumbs');
+    if (thumbsWrap) {
+      const thumbBtn = thumbsWrap.querySelectorAll('button[data-ql-thumb]')[idx];
+      if (thumbBtn) thumbBtn.remove();
+    }
+
+    if (state.qlIndex >= state.qlImages.length) {
+      state.qlIndex = 0;
+    } else if (idx < state.qlIndex) {
+      state.qlIndex = Math.max(0, state.qlIndex - 1);
+    }
+
+    setQuickLookImage(state.qlIndex);
+  }
+
   function openQuickLook(productId, triggerEl) {
     const item = state.productMap.get(productId);
     if (!item) return;
@@ -772,6 +1126,9 @@
 
     state.activeQuickLookId = productId;
     state.lastFocusedEl = triggerEl || document.activeElement;
+    const images = getProductImages(item);
+    state.qlImages = [...images];
+    state.qlIndex = 0;
 
     const pageMeta = state.pageMap.get(item.page_key);
     const accent = pageMeta?.accent_color || DEFAULT_ACCENT;
@@ -785,10 +1142,47 @@
 
     const categoryLine = [item.category_name, item.subcategory].filter(Boolean).join(' · ') || 'สินค้าคัดแล้ว';
     const proofHtml = formatProofHtml(item);
+    const hasMulti = images.length >= 2;
+    const primaryImg = images[0] || item.image_url || '';
+
+    const galleryNavHtml = hasMulti
+      ? `
+        <button type="button" class="ql-nav-btn ql-nav-prev" id="ql-nav-prev" data-ql-nav="-1" aria-label="รูปก่อนหน้า">‹</button>
+        <button type="button" class="ql-nav-btn ql-nav-next" id="ql-nav-next" data-ql-nav="1" aria-label="รูปถัดไป">›</button>
+        <span class="ql-counter mono" id="ql-counter" aria-live="polite">1 / ${images.length}</span>
+      `
+      : '';
+
+    const thumbsHtml = hasMulti
+      ? `
+        <div class="ql-thumbs" id="ql-thumbs" role="tablist" aria-label="รูปสินค้าหลายมุม">
+          ${images
+            .map(
+              (url, idx) => `
+                <button
+                  type="button"
+                  class="ql-thumb${idx === 0 ? ' is-active' : ''}"
+                  data-ql-thumb="${idx}"
+                  role="tab"
+                  aria-selected="${idx === 0 ? 'true' : 'false'}"
+                  aria-label="ดูรูปที่ ${idx + 1}"
+                >
+                  <img src="${escapeHtml(url)}" alt="" loading="lazy" decoding="async" />
+                </button>
+              `,
+            )
+            .join('')}
+        </div>
+      `
+      : '';
 
     els.qlBody.innerHTML = `
-      <div class="ql-media">
-        <img id="ql-img" src="${escapeHtml(item.image_url)}" alt="${escapeHtml(item.name)}" />
+      <div class="ql-gallery" id="ql-gallery">
+        <div class="ql-media" id="ql-media">
+          <img id="ql-img" class="ql-main-img" src="${escapeHtml(primaryImg)}" alt="${escapeHtml(item.name)}" decoding="async" />
+          ${galleryNavHtml}
+        </div>
+        ${thumbsHtml}
       </div>
       <h2 class="ql-title" id="ql-title">${escapeHtml(item.name)}</h2>
       <div class="ql-price-block">
@@ -822,6 +1216,25 @@
       </dl>
     `;
 
+    const mainImgEl = els.qlBody.querySelector('#ql-img');
+    if (mainImgEl) {
+      mainImgEl.addEventListener('error', () => {
+        const failedUrl = state.qlImages[state.qlIndex];
+        if (state.qlImages.length > 1 && failedUrl) {
+          removeBrokenQuickLookImage(failedUrl);
+        }
+      });
+    }
+
+    if (hasMulti) {
+      els.qlBody.querySelectorAll('.ql-thumb img').forEach((thumbImg) => {
+        thumbImg.addEventListener('error', () => {
+          const brokenUrl = thumbImg.getAttribute('src');
+          if (brokenUrl) removeBrokenQuickLookImage(brokenUrl);
+        });
+      });
+    }
+
     els.qlFooter.innerHTML = `
       <a class="btn-buy ql-buy-btn" id="ql-buy-btn" href="${escapeHtml(getBuyUrl(item))}" target="_blank" rel="noopener noreferrer">
         ซื้อบน Shopee ↗
@@ -844,6 +1257,8 @@
     els.qlBackdrop.classList.remove('is-open');
     document.body.classList.remove('drawer-open');
     state.activeQuickLookId = null;
+    state.qlImages = [];
+    state.qlIndex = 0;
 
     closeDrawerTimer = setTimeout(() => {
       els.qlBackdrop.hidden = true;
@@ -862,6 +1277,7 @@
      ========================================================= */
   function setBudgetFilter(nextBudget, scrollToCatalog) {
     state.budget = nextBudget;
+    state.visibleCount = CATALOG_PAGE_SIZE;
     for (const b of els.budgetChips.querySelectorAll('button[data-budget]')) {
       b.classList.toggle('active', b.getAttribute('data-budget') === nextBudget);
     }
@@ -871,13 +1287,38 @@
     }
   }
 
+  function resetCategoryFilters() {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    state.query = '';
+    state.budget = 'all';
+    state.subcategory = 'all';
+    state.visibleCount = CATALOG_PAGE_SIZE;
+    if (els.searchInput) els.searchInput.value = '';
+    if (els.searchClear) els.searchClear.hidden = true;
+    if (els.budgetChips) {
+      for (const b of els.budgetChips.querySelectorAll('button[data-budget]')) {
+        b.classList.toggle('active', b.getAttribute('data-budget') === 'all');
+      }
+    }
+  }
+
   function setPageKey(nextKey) {
+    const pageChanged = nextKey !== state.pageKey;
     state.pageKey = nextKey;
     state.collectionsExpandedInBranded = false;
+    if (pageChanged) {
+      resetCategoryFilters();
+    }
     syncUrlPage(nextKey);
+    computeScopedProducts();
     renderTopbarAndTheme();
     renderHero();
     renderCollections();
+    renderPageHighlights();
+    renderSubcategoryChips();
     renderCatalog();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -899,24 +1340,48 @@
       const data = await res.json();
       state.catalog = data;
 
-      state.productMap.clear();
-      for (const p of data.products || []) {
-        state.productMap.set(p.product_id, p);
-      }
       state.pageMap.clear();
       for (const pg of data.pages || []) {
         state.pageMap.set(pg.page_key, pg);
       }
 
-      const requestedPage = readPageFromUrl();
-      state.pageKey = requestedPage && state.pageMap.has(requestedPage) ? requestedPage : '';
+      state.productMap.clear();
+      (data.products || []).forEach((p, idx) => {
+        preIndexProduct(p, idx);
+        state.productMap.set(p.product_id, p);
+      });
 
+      if (data.products_by_page && typeof data.products_by_page === 'object') {
+        for (const list of Object.values(data.products_by_page)) {
+          if (!Array.isArray(list)) continue;
+          list.forEach((p, idx) => {
+            if (!p._searchText) preIndexProduct(p, idx);
+          });
+        }
+      }
+
+      const requestedPage = readPageFromUrl();
+      const isValidRequestedPage = Boolean(requestedPage && state.pageMap.has(requestedPage));
+      state.pageKey = isValidRequestedPage ? requestedPage : '';
+      state.visibleCount = CATALOG_PAGE_SIZE;
+      state.subcategory = 'all';
+      if (requestedPage && !isValidRequestedPage) {
+        syncUrlPage('', { replace: true });
+      }
+
+      computeScopedProducts();
       renderTopbarAndTheme();
       renderHero();
       renderCollections();
+      renderPageHighlights();
+      renderSubcategoryChips();
       renderCatalog();
       renderFooter();
       clearSeoPrerender();
+
+      if (requestedPage && !isValidRequestedPage) {
+        showToast('ไม่พบหมวดที่ระบุ แสดงสินค้าทั้งหมดแทน');
+      }
     } catch (err) {
       els.heroSkeleton.hidden = true;
       els.stateLoading.hidden = true;
@@ -928,6 +1393,8 @@
   /* =========================================================
      EVENT BINDINGS
      ========================================================= */
+  initDynamicUi();
+
   els.brandMark.addEventListener('click', (e) => {
     if (state.pageKey) {
       e.preventDefault();
@@ -956,6 +1423,13 @@
     els.btnToggleCollections.setAttribute('aria-expanded', state.collectionsExpandedInBranded ? 'true' : 'false');
   });
 
+  if (els.btnExpandCategories) {
+    els.btnExpandCategories.addEventListener('click', () => {
+      state.allCategoriesExpanded = !state.allCategoriesExpanded;
+      renderCollections();
+    });
+  }
+
   els.btnCollectionAll.addEventListener('click', () => {
     setPageKey('');
   });
@@ -971,13 +1445,24 @@
   });
 
   els.searchInput.addEventListener('input', (e) => {
-    state.query = e.target.value || '';
-    els.searchClear.hidden = !state.query;
-    renderCatalog();
+    const val = e.target.value || '';
+    els.searchClear.hidden = !val;
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      state.query = val;
+      state.visibleCount = CATALOG_PAGE_SIZE;
+      renderCatalog();
+    }, SEARCH_DEBOUNCE_MS);
   });
 
   els.searchClear.addEventListener('click', () => {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
     state.query = '';
+    state.visibleCount = CATALOG_PAGE_SIZE;
     els.searchInput.value = '';
     els.searchClear.hidden = true;
     renderCatalog();
@@ -989,20 +1474,73 @@
     setBudgetFilter(btn.getAttribute('data-budget') || 'all', false);
   });
 
+  if (els.subcatChips) {
+    els.subcatChips.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-subcat]');
+      if (!btn) return;
+      const nextSub = btn.getAttribute('data-subcat') || 'all';
+      if (nextSub === state.subcategory) return;
+      state.subcategory = nextSub;
+      state.visibleCount = CATALOG_PAGE_SIZE;
+      for (const b of els.subcatChips.querySelectorAll('button[data-subcat]')) {
+        b.classList.toggle('active', b.getAttribute('data-subcat') === nextSub);
+      }
+      renderCatalog();
+    });
+  }
+
   els.sortSelect.addEventListener('change', (e) => {
     state.sort = e.target.value || 'sold';
+    state.visibleCount = CATALOG_PAGE_SIZE;
     renderCatalog();
   });
 
+  if (els.btnLoadMore) {
+    els.btnLoadMore.addEventListener('click', () => {
+      const prevShown = Math.min(state.visibleCount, state.filteredProducts.length);
+      state.visibleCount += CATALOG_PAGE_SIZE;
+      renderCatalog({ append: true, startFrom: prevShown });
+    });
+  }
+
+  if (els.btnBackToTop) {
+    els.btnBackToTop.addEventListener('click', () => {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  }
+
+  window.addEventListener(
+    'scroll',
+    () => {
+      if (!els.btnBackToTop || scrollRafId !== null) return;
+      scrollRafId = requestAnimationFrame(() => {
+        scrollRafId = null;
+        els.btnBackToTop.classList.toggle('is-visible', window.scrollY > 600);
+      });
+    },
+    { passive: true },
+  );
+
   els.btnResetFilters.addEventListener('click', () => {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
     state.query = '';
     state.budget = 'all';
+    state.subcategory = 'all';
     state.sort = 'sold';
+    state.visibleCount = CATALOG_PAGE_SIZE;
     els.searchInput.value = '';
     els.searchClear.hidden = true;
     els.sortSelect.value = 'sold';
     for (const b of els.budgetChips.querySelectorAll('button[data-budget]')) {
       b.classList.toggle('active', b.getAttribute('data-budget') === 'all');
+    }
+    if (els.subcatChips) {
+      for (const b of els.subcatChips.querySelectorAll('button[data-subcat]')) {
+        b.classList.toggle('active', b.getAttribute('data-subcat') === 'all');
+      }
     }
     renderCatalog();
   });
@@ -1042,11 +1580,120 @@
     }
   });
 
-  // Keyboard support for [role="button"][data-quick-look]
+  // Desktop Hover Swap (On-Demand lazy load of 2nd image only when hovered on hover-capable pointers)
+  const canHoverFine = () =>
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+
+  function ensureCardHoverImage(mediaEl) {
+    if (!mediaEl || mediaEl.dataset.hoverLoaded === '1' || mediaEl.dataset.hoverFailed === '1') return;
+    const hoverUrl = mediaEl.getAttribute('data-hover-img');
+    if (!hoverUrl) return;
+
+    mediaEl.dataset.hoverLoaded = '1';
+    const img2 = document.createElement('img');
+    img2.className = 'card-img-secondary';
+    img2.alt = '';
+    img2.setAttribute('aria-hidden', 'true');
+    img2.loading = 'lazy';
+    img2.decoding = 'async';
+    img2.addEventListener('load', () => {
+      img2.classList.add('is-loaded');
+    });
+    img2.addEventListener('error', () => {
+      mediaEl.dataset.hoverFailed = '1';
+      img2.remove();
+    });
+    const primaryImg = mediaEl.querySelector('.card-img-primary');
+    if (primaryImg && primaryImg.nextSibling) {
+      mediaEl.insertBefore(img2, primaryImg.nextSibling);
+    } else {
+      mediaEl.appendChild(img2);
+    }
+    img2.src = hoverUrl;
+  }
+
+  if (els.gridProducts) {
+    els.gridProducts.addEventListener('mouseover', (e) => {
+      if (!canHoverFine()) return;
+      const card = e.target.closest('.product-card');
+      if (!card) return;
+      const mediaEl = card.querySelector('.card-media[data-hover-img]');
+      if (mediaEl) ensureCardHoverImage(mediaEl);
+    });
+  }
+
+  // Quick-Look Gallery interactions (thumbnails, prev/next arrows, mobile touch swipe)
+  if (els.qlBody) {
+    els.qlBody.addEventListener('click', (e) => {
+      const navBtn = e.target.closest('[data-ql-nav]');
+      if (navBtn) {
+        const delta = Number(navBtn.getAttribute('data-ql-nav')) || 0;
+        if (delta !== 0) setQuickLookImage(state.qlIndex + delta);
+        return;
+      }
+      const thumbBtn = e.target.closest('[data-ql-thumb]');
+      if (thumbBtn) {
+        const idx = Number(thumbBtn.getAttribute('data-ql-thumb'));
+        if (Number.isInteger(idx)) setQuickLookImage(idx);
+      }
+    });
+
+    let qlTouchStartX = 0;
+    let qlTouchStartY = 0;
+    let qlTouchActive = false;
+
+    els.qlBody.addEventListener(
+      'touchstart',
+      (e) => {
+        if (state.qlImages.length < 2) return;
+        if (!e.target.closest('.ql-media')) return;
+        const t = e.touches && e.touches[0];
+        if (!t) return;
+        qlTouchStartX = t.clientX;
+        qlTouchStartY = t.clientY;
+        qlTouchActive = true;
+      },
+      { passive: true },
+    );
+
+    els.qlBody.addEventListener(
+      'touchend',
+      (e) => {
+        if (!qlTouchActive) return;
+        qlTouchActive = false;
+        if (state.qlImages.length < 2) return;
+        const t = e.changedTouches && e.changedTouches[0];
+        if (!t) return;
+        const dx = t.clientX - qlTouchStartX;
+        const dy = t.clientY - qlTouchStartY;
+        if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy)) {
+          setQuickLookImage(dx < 0 ? state.qlIndex + 1 : state.qlIndex - 1);
+        }
+      },
+      { passive: true },
+    );
+  }
+
+  // Keyboard support for [role="button"][data-quick-look] + Quick-Look ArrowLeft/ArrowRight
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !els.qlBackdrop.hidden) {
-      closeQuickLook();
-      return;
+    if (!els.qlBackdrop.hidden) {
+      if (e.key === 'Escape') {
+        closeQuickLook();
+        return;
+      }
+      if (state.qlImages.length >= 2) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setQuickLookImage(state.qlIndex - 1);
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          setQuickLookImage(state.qlIndex + 1);
+          return;
+        }
+      }
     }
     if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[data-quick-look][role="button"]')) {
       e.preventDefault();
@@ -1065,11 +1712,25 @@
 
   window.addEventListener('popstate', () => {
     if (!state.catalog) return;
-    const nextPage = readPageFromUrl();
-    state.pageKey = nextPage && state.pageMap.has(nextPage) ? nextPage : '';
+    const requestedPage = readPageFromUrl();
+    const isValidRequestedPage = Boolean(requestedPage && state.pageMap.has(requestedPage));
+    const nextPageKey = isValidRequestedPage ? requestedPage : '';
+    const pageChanged = nextPageKey !== state.pageKey;
+    state.pageKey = nextPageKey;
+    state.collectionsExpandedInBranded = false;
+    if (pageChanged) {
+      resetCategoryFilters();
+    }
+    if (requestedPage && !isValidRequestedPage) {
+      syncUrlPage('', { replace: true });
+      showToast('ไม่พบหมวดที่ระบุ แสดงสินค้าทั้งหมดแทน');
+    }
+    computeScopedProducts();
     renderTopbarAndTheme();
     renderHero();
     renderCollections();
+    renderPageHighlights();
+    renderSubcategoryChips();
     renderCatalog();
   });
 
